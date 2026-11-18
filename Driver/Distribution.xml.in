@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>RoutingBridge Audio</title>
+  <welcome file="Welcome.html"/>
+  <options customize="never" require-scripts="false"/>
+  <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+  <choices-outline><line choice="driver"/></choices-outline>
+  <choice id="driver" visible="false" title="RoutingBridge Audio"><pkg-ref id="com.routingbridge.audio.pkg"/></choice>
+  <pkg-ref id="com.routingbridge.audio.pkg" version="1.0.0" onConclusion="RequireRestart">RoutingBridgeAudio-component.pkg</pkg-ref>
+</installer-gui-script>

@@ -1,5 +1,8 @@
 #include <juce_audio_utils/juce_audio_utils.h>
-#include "HeadphoneFeed.h"
+#include "SpatialMix.h"
+#include "SpeakerSettings.h"
+#include "StartupEnvelope.h"
+#include <CoreAudio/CoreAudio.h>
 
 namespace
 {
@@ -16,12 +19,6 @@ constexpr std::array<int, kBridgeChannels> kADMPlayerMotuOutputs {
 constexpr std::array<const char*, kInputScanChannels> kSpeakerNames {
     "L", "R", "C", "LFE", "Ls", "Rs", "Lrs", "Rrs",
     "Ltf", "Rtf", "Ltr", "Rtr", "Tfc", "Tbc", "Lw", "Rw"
-};
-
-struct SpeakerConfigState
-{
-    std::array<int, kInputScanChannels> outputs {};
-    std::array<float, kInputScanChannels> gains {};
 };
 
 template <typename T>
@@ -253,13 +250,30 @@ public:
         for (auto& gain : inputGains)
             gain.store (1.0f, std::memory_order_relaxed);
 
-        loadADMPlayerMotuMapping();
+        juce::PropertiesFile::Options options;
+        options.applicationName = "RoutingBridge";
+        options.filenameSuffix = "settings";
+        options.folderName = "RoutingBridge";
+        options.osxLibrarySubFolder = "Application Support";
+        preferences.setStorageParameters (options);
+        phantomCenterEnabled.store (preferences.getUserSettings()->getBoolValue ("phantomCenter", true));
 
-        auto inputError = inputManager.initialise (kInputScanChannels, kOutputChannels, nullptr, false);
+        headphoneFeedEnabled.store (preferences.getUserSettings()->getBoolValue ("headphoneFeed", true));
+        auto savedSpeakers = preferences.getUserSettings()->getXmlValue ("speakerConfiguration");
+        speakerSettings.restore (savedSpeakers.get());
+        for (size_t index = 0; index < lrSumOutputs.size(); ++index)
+            lrSumOutputs[index].store (speakerSettings.lrSumOutputs[index], std::memory_order_relaxed);
+        for (size_t ch = 0; ch < mapping.size(); ++ch)
+        {
+            mapping[ch].store (speakerSettings.routes[ch], std::memory_order_relaxed);
+            inputGains[ch].store (speakerSettings.speakers.gains[ch], std::memory_order_relaxed);
+        }
+
+        auto inputError = inputManager.initialise (0, 0, nullptr, false);
         juce::String outputError;
         ensureCoreAudioTypeSelected (inputManager);
-        auto selectionError = selectDefaultDevicesIfPresent();
         inputManager.addAudioCallback (&bridgeCallback);
+        auto selectionError = selectDefaultDevicesIfPresent();
 
         if (selectionError.isNotEmpty())
             lastError = selectionError;
@@ -279,9 +293,36 @@ public:
         return getDeviceNames (inputManager, true);
     }
 
+    juce::String useAppAudioDevice()
+    {
+        const auto name = findDeviceContaining (inputManager, true, "RoutingBridge Audio");
+        if (name.isEmpty())
+            return "Install RoutingBridge Audio and restart your Mac first";
+        if (! isOutputOpen() || getOutputDeviceName() == name)
+            return "Select the MOTU hardware output before using the app audio device";
+        if (const auto error = setInputDevice (name); error.isNotEmpty())
+            return error;
+
+        // Only this explicit user action changes the Mac's default playback device.
+        CFStringRef uid = CFSTR ("com.routingbridge.audio.device");
+        AudioObjectID device = kAudioObjectUnknown;
+        UInt32 size = sizeof (device);
+        AudioObjectPropertyAddress address { kAudioHardwarePropertyTranslateUIDToDevice,
+                                            kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+        auto status = AudioObjectGetPropertyData (kAudioObjectSystemObject, &address,
+                                                  sizeof (uid), &uid, &size, &device);
+        if (status != noErr || device == kAudioObjectUnknown)
+            return "RoutingBridge Audio could not be located by Core Audio";
+        address.mSelector = kAudioHardwarePropertyDefaultOutputDevice;
+        status = AudioObjectSetPropertyData (kAudioObjectSystemObject, &address, 0, nullptr, sizeof (device), &device);
+        return status == noErr ? juce::String() : "Could not select the Mac playback output (Core Audio " + juce::String (status) + ")";
+    }
+
     juce::StringArray getOutputDevices()
     {
-        return getDeviceNames (inputManager, false);
+        auto names = getDeviceNames (inputManager, false);
+        names.removeString ("RoutingBridge Audio"); // Feeding the loopback into itself causes feedback.
+        return names;
     }
 
     juce::String getInputDeviceName() const { return inputManager.getAudioDeviceSetup().inputDeviceName; }
@@ -289,6 +330,8 @@ public:
 
     juce::Array<double> getSampleRates() const
     {
+        if (getInputDeviceName() == "RoutingBridge Audio")
+            return { 48000.0 };
         if (auto* device = inputManager.getCurrentAudioDevice())
             return device->getAvailableSampleRates();
 
@@ -327,14 +370,22 @@ public:
         setup.outputChannels = channelMask (kOutputChannels);
         setup.useDefaultInputChannels = false;
         setup.useDefaultOutputChannels = false;
-        setup.sampleRate = getSampleRate();
+        setup.sampleRate = deviceName == "RoutingBridge Audio" ? 48000.0 : getSampleRate();
         setup.bufferSize = getBufferSize();
         resetTransport();
-        return inputManager.setAudioDeviceSetup (setup, true);
+        const auto error = inputManager.setAudioDeviceSetup (setup, true);
+        if (error.isEmpty())
+        {
+            preferences.getUserSettings()->setValue ("inputDevice", deviceName);
+            preferences.getUserSettings()->saveIfNeeded();
+        }
+        return error;
     }
 
     juce::String setOutputDevice (const juce::String& deviceName)
     {
+        if (deviceName == "RoutingBridge Audio")
+            return "Select a hardware output; RoutingBridge Audio cannot feed itself";
         auto setup = inputManager.getAudioDeviceSetup();
         setup.outputDeviceName = deviceName;
         setup.inputChannels = channelMask (kInputScanChannels);
@@ -351,6 +402,8 @@ public:
 
     juce::String setSampleRate (double sampleRate)
     {
+        if (getInputDeviceName() == "RoutingBridge Audio" && sampleRate != 48000.0)
+            return "RoutingBridge Audio operates at 48 kHz";
         auto inputSetup = inputManager.getAudioDeviceSetup();
         inputSetup.sampleRate = sampleRate;
         inputSetup.inputChannels = channelMask (kInputScanChannels);
@@ -377,10 +430,14 @@ public:
         return error;
     }
 
-    void setMapping (int outputChannel, int inputChannel)
+    juce::String setMapping (int outputChannel, int inputChannel)
     {
         if (juce::isPositiveAndBelow (outputChannel, kOutputChannels))
+        {
             mapping[(size_t) outputChannel].store (inputChannel, std::memory_order_relaxed);
+            return saveSpeakerSettings();
+        }
+        return {};
     }
 
     void applySpeakerOutputs (const std::array<int, kInputScanChannels>& inputToOutput)
@@ -397,12 +454,23 @@ public:
         }
     }
 
-    void applySpeakerConfig (const SpeakerConfigState& config)
+    juce::String applySpeakerConfig (const SpeakerConfigState& config)
     {
+        speakerSettings.speakers = config;
         applySpeakerOutputs (config.outputs);
 
         for (int ch = 0; ch < kInputScanChannels; ++ch)
             inputGains[(size_t) ch].store (config.gains[(size_t) ch], std::memory_order_relaxed);
+        return saveSpeakerSettings();
+    }
+
+    SpeakerConfigState getSpeakerConfig() const
+    {
+        auto config = speakerSettings.speakers;
+        const auto outputs = getSpeakerOutputs();
+        for (size_t ch = 0; ch < kBridgeChannels; ++ch)
+            config.outputs[ch] = outputs[ch];
+        return config;
     }
 
     std::array<int, kInputScanChannels> getSpeakerOutputs() const
@@ -439,15 +507,43 @@ public:
     float getLastInputPeak() const { return lastInputPeak.load (std::memory_order_relaxed); }
     juce::String getLastError() const { return lastError; }
     void setTestToneEnabled (bool enabled) { testToneEnabled.store (enabled, std::memory_order_relaxed); }
-    void setHeadphoneFeedEnabled (bool enabled) { headphoneFeedEnabled.store (enabled, std::memory_order_relaxed); }
+    bool isPhantomCenterEnabled() const { return phantomCenterEnabled.load (std::memory_order_relaxed); }
+    void setPhantomCenterEnabled (bool enabled)
+    {
+        phantomCenterEnabled.store (enabled, std::memory_order_relaxed);
+        preferences.getUserSettings()->setValue ("phantomCenter", enabled);
+        preferences.getUserSettings()->saveIfNeeded();
+    }
+    bool isHeadphoneFeedEnabled() const { return headphoneFeedEnabled.load (std::memory_order_relaxed); }
+    void setHeadphoneFeedEnabled (bool enabled)
+    {
+        headphoneFeedEnabled.store (enabled, std::memory_order_relaxed);
+        preferences.getUserSettings()->setValue ("headphoneFeed", enabled);
+        preferences.getUserSettings()->saveIfNeeded();
+    }
     bool isHeadphoneFeedActive() const
     {
         return headphoneFeedEnabled.load (std::memory_order_relaxed)
             && motuOutputSelected.load (std::memory_order_relaxed);
     }
+    bool isLRSumEnabled (int output) const
+    {
+        return output >= 3 && output <= 4 && lrSumOutputs[(size_t) (output - 3)].load (std::memory_order_relaxed);
+    }
+    juce::String setLRSumEnabled (int output, bool enabled)
+    {
+        if (output < 3 || output > 4)
+            return {};
+        lrSumOutputs[(size_t) (output - 3)].store (enabled, std::memory_order_relaxed);
+        speakerSettings.lrSumOutputs[(size_t) (output - 3)] = enabled;
+        return saveSpeakerSettings();
+    }
     bool isTestToneEnabled() const { return testToneEnabled.load (std::memory_order_relaxed); }
 
-    bool isInputOpen() const { return inputManager.getCurrentAudioDevice() != nullptr; }
+    bool isInputOpen() const
+    {
+        return inputManager.getCurrentAudioDevice() != nullptr && getInputDeviceName().isNotEmpty();
+    }
     bool isOutputOpen() const
     {
         const auto setup = inputManager.getAudioDeviceSetup();
@@ -455,44 +551,53 @@ public:
     }
 
 private:
-    void loadADMPlayerMotuMapping()
+    juce::String saveSpeakerSettings()
     {
-        for (auto& output : mapping)
-            output.store (-1, std::memory_order_relaxed);
-
-        for (int inputCh = 0; inputCh < kBridgeChannels; ++inputCh)
-        {
-            const auto outputCh = kADMPlayerMotuOutputs[(size_t) inputCh] - 1;
-
-            if (juce::isPositiveAndBelow (outputCh, kOutputChannels))
-                mapping[(size_t) outputCh].store (inputCh, std::memory_order_relaxed);
-        }
+        for (size_t ch = 0; ch < mapping.size(); ++ch)
+            speakerSettings.routes[ch] = getMapping ((int) ch);
+        const auto xml = speakerSettings.toXml();
+        preferences.getUserSettings()->setValue ("speakerConfiguration", &xml);
+        return preferences.getUserSettings()->saveIfNeeded() ? juce::String()
+                                                            : "Could not save speaker configuration";
     }
 
     juce::String selectDefaultDevicesIfPresent()
     {
         juce::String error;
 
-        if (const auto danteDevice = findDeviceContaining (inputManager, true, "dante"); danteDevice.isNotEmpty())
-            error = setInputDevice (danteDevice);
+        const auto savedInput = preferences.getUserSettings()->getValue ("inputDevice");
+        juce::String selectedInput;
+        if (getInputDevices().contains (savedInput))
+            selectedInput = savedInput;
         else
-        {
-            closeInputDevice();
-            error = "No Dante input device was found";
-        }
+            for (const auto* hint : { "RoutingBridge Audio", "BlackHole 16ch", "BlackHole 64ch", "Dolby Audio Bridge", "Dante" })
+                if (const auto device = findDeviceContaining (inputManager, true, hint); device.isNotEmpty())
+                {
+                    selectedInput = device;
+                    break;
+                }
 
-        if (const auto motuDevice = findDeviceContaining (inputManager, false, "1248"); motuDevice.isNotEmpty())
+        const auto output = findDeviceContaining (inputManager, false, "1248");
+        auto setup = inputManager.getAudioDeviceSetup();
+        setup.inputDeviceName = selectedInput;
+        setup.outputDeviceName = output;
+        setup.inputChannels = selectedInput.isNotEmpty() ? channelMask (kInputScanChannels) : juce::BigInteger();
+        setup.outputChannels = output.isNotEmpty() ? channelMask (kOutputChannels) : juce::BigInteger();
+        setup.useDefaultInputChannels = false;
+        setup.useDefaultOutputChannels = false;
+        setup.sampleRate = 48000.0;
+        setup.bufferSize = 256;
+        error = inputManager.setAudioDeviceSetup (setup, false);
+        motuOutputSelected.store (error.isEmpty() && output.isNotEmpty());
+        if (error.isEmpty() && selectedInput.isNotEmpty())
         {
-            const auto outputError = setOutputDevice (motuDevice);
-            if (error.isEmpty())
-                error = outputError;
+            preferences.getUserSettings()->setValue ("inputDevice", selectedInput);
+            preferences.getUserSettings()->saveIfNeeded();
         }
-        else
-        {
-            closeOutputDevice();
-            if (error.isEmpty())
-                error = "No MOTU 1248 output device was found";
-        }
+        if (error.isEmpty() && selectedInput.isEmpty())
+            error = "Install the app audio device, or select another multichannel input";
+        if (output.isEmpty())
+            error += (error.isEmpty() ? "" : "; ") + juce::String ("No MOTU 1248 output device was found");
 
         return error;
     }
@@ -526,13 +631,18 @@ private:
                 renderTestTone (outputChannelData, bridgedChannels, numSamples);
             else
             {
-                renderMappedInput (inputChannelData, numInputChannels, outputChannelData, bridgedChannels, numSamples);
-                if (owner.isHeadphoneFeedActive())
-                    renderHeadphoneFeed (inputChannelData, numInputChannels, outputChannelData, bridgedChannels, numSamples,
-                                         owner.inputGains[0].load (std::memory_order_relaxed),
-                                         owner.inputGains[1].load (std::memory_order_relaxed));
+                std::array<int, spatialMix::outputCount> routes;
+                std::array<float, spatialMix::inputCount> gains;
+                for (size_t ch = 0; ch < routes.size(); ++ch)
+                    routes[ch] = owner.mapping[ch].load (std::memory_order_relaxed);
+                for (size_t ch = 0; ch < gains.size(); ++ch)
+                    gains[ch] = owner.inputGains[ch].load (std::memory_order_relaxed);
+                spatialMix::render (inputChannelData, numInputChannels, outputChannelData, bridgedChannels,
+                                    numSamples, routes, gains, owner.isPhantomCenterEnabled(),
+                                    owner.isHeadphoneFeedActive(), owner.isLRSumEnabled (3), owner.isLRSumEnabled (4));
             }
 
+            startupEnvelope.process (outputChannelData, numOutputChannels, numSamples);
             owner.outputMeters.update (const_cast<const float* const*> (outputChannelData),
                                        bridgedChannels,
                                        numSamples);
@@ -540,6 +650,8 @@ private:
 
         void audioDeviceAboutToStart (juce::AudioIODevice* device) override
         {
+            startupEnvelope.reset (device != nullptr ? device->getCurrentSampleRate() : 48000.0);
+            testTonePhase = 0.0;
             if (device != nullptr)
             {
                 owner.inputSampleRate.store (device->getCurrentSampleRate(), std::memory_order_relaxed);
@@ -566,29 +678,6 @@ private:
             return peak;
         }
 
-        void renderMappedInput (const float* const* inputChannelData,
-                                int numInputChannels,
-                                float* const* outputChannelData,
-                                int numOutputChannels,
-                                int numSamples) const
-        {
-            for (int outCh = 0; outCh < numOutputChannels; ++outCh)
-            {
-                if (outputChannelData[outCh] == nullptr)
-                    continue;
-
-                const auto sourceCh = owner.mapping[(size_t) outCh].load (std::memory_order_relaxed);
-
-                if (sourceCh < 0 || sourceCh >= numInputChannels || inputChannelData[sourceCh] == nullptr)
-                    continue;
-
-                juce::FloatVectorOperations::copy (outputChannelData[outCh], inputChannelData[sourceCh], numSamples);
-                const auto gain = owner.inputGains[(size_t) sourceCh].load (std::memory_order_relaxed);
-                if (std::abs (gain - 1.0f) > 0.000001f)
-                    juce::FloatVectorOperations::multiply (outputChannelData[outCh], gain, numSamples);
-            }
-        }
-
         void renderTestTone (float* const* outputChannelData, int numOutputChannels, int numSamples)
         {
             const auto sampleRate = owner.outputSampleRate.load (std::memory_order_relaxed);
@@ -609,6 +698,7 @@ private:
         }
 
         BridgeEngine& owner;
+        StartupEnvelope startupEnvelope;
         double testTonePhase = 0.0;
     };
 
@@ -768,6 +858,8 @@ private:
         lastInputPeak.store (0.0f, std::memory_order_relaxed);
     }
 
+    SpeakerSettings speakerSettings;
+    juce::ApplicationProperties preferences;
     juce::AudioDeviceManager inputManager;
     AudioFifo fifo;
     MeterBank inputMeters;
@@ -782,6 +874,8 @@ private:
     std::atomic<float> lastInputPeak { 0.0f };
     std::atomic<bool> testToneEnabled { false };
     std::atomic<bool> headphoneFeedEnabled { true };
+    std::array<std::atomic<bool>, 2> lrSumOutputs {};
+    std::atomic<bool> phantomCenterEnabled { true };
     std::atomic<bool> motuOutputSelected { false };
     std::array<std::atomic<float>, kInputScanChannels> inputGains {};
     juce::String lastError;
@@ -833,12 +927,8 @@ private:
 class SpeakerConfigComponent final : public juce::Component
 {
 public:
-    explicit SpeakerConfigComponent (std::array<int, kInputScanChannels> currentOutputsIn)
-        : currentOutputs (currentOutputsIn)
+    explicit SpeakerConfigComponent (const SpeakerConfigState& config)
     {
-        for (auto& gain : currentConfig.gains)
-            gain = 1.0f;
-        currentConfig.outputs = currentOutputs;
 
         for (int ch = 0; ch < kInputScanChannels; ++ch)
         {
@@ -852,23 +942,24 @@ public:
             outputBox.addItem ("None", 1);
             for (int out = 1; out <= kOutputChannels; ++out)
                 outputBox.addItem (juce::String (out), out + 1);
-            outputBox.setSelectedId (currentOutputs[(size_t) ch] + 1, juce::dontSendNotification);
+            outputBox.setSelectedId (config.outputs[(size_t) ch] + 1, juce::dontSendNotification);
             addAndMakeVisible (outputBox);
 
             auto& trim = trimEditors[(size_t) ch];
             trim.setInputRestrictions (8, "-.0123456789");
-            trim.setText ("0.0", juce::dontSendNotification);
+            trim.setText (juce::String (20.0 * std::log10 (config.gains[(size_t) ch]), 3), juce::dontSendNotification);
             trim.setJustification (juce::Justification::centred);
             addAndMakeVisible (trim);
 
             auto& delay = delayEditors[(size_t) ch];
             delay.setInputRestrictions (6, "0123456789");
-            delay.setText ("0", juce::dontSendNotification);
+            delay.setText (juce::String (config.delaysMs[(size_t) ch]), juce::dontSendNotification);
+            delay.setTooltip ("Saved with the configuration; delay processing is not implemented yet.");
             delay.setJustification (juce::Justification::centred);
             addAndMakeVisible (delay);
         }
 
-        header.setText ("Channel          Output        Trim dB       Delay ms", juce::dontSendNotification);
+        header.setText ("Channel          Output        Trim dB       Delay ms (inactive)", juce::dontSendNotification);
         header.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.75f));
         addAndMakeVisible (header);
 
@@ -932,8 +1023,9 @@ private:
         for (int ch = 0; ch < kInputScanChannels; ++ch)
         {
             config.outputs[(size_t) ch] = outputBoxes[(size_t) ch].getSelectedId() - 1;
-            const auto trimDb = trimEditors[(size_t) ch].getText().getDoubleValue();
+            const auto trimDb = clampValue (trimEditors[(size_t) ch].getText().getDoubleValue(), -60.0, 20.0);
             config.gains[(size_t) ch] = (float) std::pow (10.0, trimDb / 20.0);
+            config.delaysMs[(size_t) ch] = clampValue (delayEditors[(size_t) ch].getText().getIntValue(), 0, 999999);
         }
 
         return config;
@@ -950,8 +1042,6 @@ private:
         }
     }
 
-    std::array<int, kInputScanChannels> currentOutputs {};
-    SpeakerConfigState currentConfig;
     juce::Label header;
     std::array<juce::Label, kInputScanChannels> nameLabels;
     std::array<juce::ComboBox, kInputScanChannels> outputBoxes;
@@ -969,7 +1059,7 @@ class MainComponent final : public juce::Component,
 public:
     MainComponent()
     {
-        addLabeledCombo ("Dante input", inputDeviceBox);
+        addLabeledCombo ("Audio input", inputDeviceBox);
         addLabeledCombo ("MOTU output", outputDeviceBox);
         addLabeledCombo ("Sample rate", sampleRateBox);
         addLabeledCombo ("Buffer", bufferSizeBox);
@@ -982,13 +1072,67 @@ public:
         addAndMakeVisible (testToneButton);
 
         headphoneFeedButton.setButtonText ("L/R sum to Headphone 2 (15/16)");
-        headphoneFeedButton.setToggleState (true, juce::dontSendNotification);
+        headphoneFeedButton.setToggleState (engine.isHeadphoneFeedEnabled(), juce::dontSendNotification);
         headphoneFeedButton.onClick = [this]
         {
             engine.setHeadphoneFeedEnabled (headphoneFeedButton.getToggleState());
             refreshMatrix();
         };
         addAndMakeVisible (headphoneFeedButton);
+
+        for (size_t index = 0; index < lrSumButtons.size(); ++index)
+        {
+            const int output = (int) index + 3;
+            auto& button = lrSumButtons[index];
+            button.setButtonText ("L/R sum to " + juce::String (output));
+            button.setToggleState (engine.isLRSumEnabled (output), juce::dontSendNotification);
+            button.setTooltip ("Replace output " + juce::String (output)
+                + " with (L + R) / 2 after trims and phantom-center processing. Turn off to restore its matrix route.");
+            button.onClick = [this, index, output]
+            {
+                lastError = engine.setLRSumEnabled (output, lrSumButtons[index].getToggleState());
+                refreshMatrix();
+            };
+            addAndMakeVisible (button);
+        }
+
+        phantomCenterButton.setButtonText ("Phantom center (-3 dB; 6 dB headroom)");
+        phantomCenterButton.setToggleState (engine.isPhantomCenterEnabled(), juce::dontSendNotification);
+        phantomCenterButton.onClick = [this]
+        {
+            engine.setPhantomCenterEnabled (phantomCenterButton.getToggleState());
+            refreshMatrix();
+        };
+        addAndMakeVisible (phantomCenterButton);
+
+        installAudioButton.setButtonText ("Install audio device...");
+        installAudioButton.setTooltip ("Install RoutingBridge Audio. Requires macOS administrator authentication and a restart.");
+        installAudioButton.onClick = [this]
+        {
+            const auto package = juce::File::getSpecialLocation (juce::File::currentApplicationFile)
+                .getChildFile ("Contents/Resources/RoutingBridgeAudio.pkg");
+            if (! package.existsAsFile() || ! package.startAsProcess())
+                lastError = "Could not open the bundled RoutingBridge Audio installer";
+        };
+        addAndMakeVisible (installAudioButton);
+
+        useAudioButton.setButtonText ("Use app audio device");
+        useAudioButton.setTooltip ("Select RoutingBridge Audio as input and as the Mac playback output. Select MOTU output first.");
+        useAudioButton.onClick = [this]
+        {
+            lastError = engine.useAppAudioDevice();
+            refreshDevices();
+            refreshRatesAndBuffers();
+            refreshMatrix();
+        };
+        addAndMakeVisible (useAudioButton);
+
+        audioSetupButton.setButtonText ("Audio MIDI Setup");
+        audioSetupButton.onClick = []
+        {
+            juce::File ("/System/Applications/Utilities/Audio MIDI Setup.app").startAsProcess();
+        };
+        addAndMakeVisible (audioSetupButton);
 
         speakerConfigButton.setButtonText ("Speaker config");
         speakerConfigButton.onClick = [this] { showSpeakerConfig(); };
@@ -1000,7 +1144,7 @@ public:
 
         for (int ch = 0; ch < kBridgeChannels; ++ch)
         {
-            inputLabels[(size_t) ch].setText ("In " + juce::String (ch + 1), juce::dontSendNotification);
+            inputLabels[(size_t) ch].setText (juce::String (ch + 1) + " " + kSpeakerNames[(size_t) ch], juce::dontSendNotification);
             inputMeterLabels[(size_t) ch].setText (juce::String (ch + 1), juce::dontSendNotification);
             inputLabels[(size_t) ch].setJustificationType (juce::Justification::centred);
             inputMeterLabels[(size_t) ch].setJustificationType (juce::Justification::centred);
@@ -1016,7 +1160,7 @@ public:
                 button.setRadioGroupId (1000 + out, juce::dontSendNotification);
                 button.onClick = [this, out, ch]
                 {
-                    engine.setMapping (out, ch);
+                    lastError = engine.setMapping (out, ch);
                     refreshMatrix();
                 };
                 addAndMakeVisible (button);
@@ -1040,13 +1184,13 @@ public:
         refreshMatrix();
         lastError = engine.getLastError();
         startTimerHz (20);
-        setSize (1240, 760);
+        setSize (1240, 860);
     }
 
     void resized() override
     {
         auto area = getLocalBounds().reduced (16);
-        auto top = area.removeFromTop (114);
+        auto top = area.removeFromTop (186);
         auto row1 = top.removeFromTop (36);
         inputDeviceBox.setBounds (row1.removeFromLeft (330).reduced (4));
         outputDeviceBox.setBounds (row1.removeFromLeft (330).reduced (4));
@@ -1056,6 +1200,14 @@ public:
         testToneButton.setBounds (actions.removeFromLeft (150).reduced (8, 4));
         speakerConfigButton.setBounds (actions.removeFromLeft (170).reduced (8, 4));
         headphoneFeedButton.setBounds (actions.removeFromLeft (340).reduced (8, 4));
+        phantomCenterButton.setBounds (actions.removeFromLeft (440).reduced (8, 4));
+        auto sumActions = top.removeFromTop (36);
+        for (auto& button : lrSumButtons)
+            button.setBounds (sumActions.removeFromLeft (180).reduced (8, 4));
+        auto deviceActions = top.removeFromTop (36);
+        installAudioButton.setBounds (deviceActions.removeFromLeft (210).reduced (4));
+        useAudioButton.setBounds (deviceActions.removeFromLeft (230).reduced (4));
+        audioSetupButton.setBounds (deviceActions.removeFromLeft (190).reduced (4));
         statusLabel.setBounds (top.removeFromTop (42).reduced (4));
 
         auto meterArea = area.removeFromLeft (360);
@@ -1171,19 +1323,23 @@ private:
             for (int in = 0; in < kBridgeChannels; ++in)
             {
                 auto& button = matrix[(size_t) out][(size_t) in];
-                const bool reserved = out >= 14 && engine.isHeadphoneFeedActive();
+                const bool speakerSum = engine.isLRSumEnabled (out + 1);
+                const bool reserved = speakerSum || (out >= 14 && engine.isHeadphoneFeedActive());
                 button.setEnabled (! reserved);
                 button.setToggleState (! reserved && engine.getMapping (out) == in, juce::dontSendNotification);
-                button.setTooltip (reserved ? "Reserved for L/R sum to Headphone 2" : "");
+                button.setTooltip (speakerSum ? "Reserved for L/R sum to " + juce::String (out + 1)
+                    : reserved ? "Reserved for L/R sum to Headphone 2"
+                    : engine.isPhantomCenterEnabled() && in == 2 ? "Center is folded into L/R; this source is silent"
+                    : engine.isPhantomCenterEnabled() && in < 2 ? "Front includes center at -3 dB; mix has 6 dB headroom" : "");
             }
     }
 
     void showSpeakerConfig()
     {
-        auto* content = new SpeakerConfigComponent (engine.getSpeakerOutputs());
+        auto* content = new SpeakerConfigComponent (engine.getSpeakerConfig());
         content->onApply = [this] (SpeakerConfigState config)
         {
-            engine.applySpeakerConfig (config);
+            lastError = engine.applySpeakerConfig (config);
             refreshMatrix();
         };
         content->onClose = [content]
@@ -1217,6 +1373,7 @@ private:
         auto status = "Input: " + juce::String (engine.isInputOpen() ? "open" : "closed")
                     + " peak " + juce::String (engine.getLastInputPeak(), 4)
                     + "    Output: " + juce::String (engine.isOutputOpen() ? "open" : "closed")
+                    + "    Phantom: " + juce::String (engine.isPhantomCenterEnabled() ? "on (-6 dB)" : "off")
                     + "    HP2 sum: " + juce::String (engine.isHeadphoneFeedActive() ? "on (15/16)" : "off")
                     + "    MOTU test: " + juce::String (engine.isTestToneEnabled() ? "on" : "off");
 
@@ -1254,6 +1411,7 @@ private:
         }
     }
 
+    juce::TooltipWindow tooltips { this, 500 };
     BridgeEngine engine;
     juce::ComboBox inputDeviceBox;
     juce::ComboBox outputDeviceBox;
@@ -1261,7 +1419,12 @@ private:
     juce::ComboBox bufferSizeBox;
     juce::ToggleButton testToneButton;
     juce::ToggleButton headphoneFeedButton;
+    std::array<juce::ToggleButton, 2> lrSumButtons;
+    juce::ToggleButton phantomCenterButton;
     juce::TextButton speakerConfigButton;
+    juce::TextButton installAudioButton;
+    juce::TextButton useAudioButton;
+    juce::TextButton audioSetupButton;
     juce::Label statusLabel;
     juce::String lastError;
     std::array<juce::Label, kBridgeChannels> inputLabels;

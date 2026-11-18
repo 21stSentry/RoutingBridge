@@ -14,7 +14,7 @@ juce_add_gui_app(RoutingBridge
     BUNDLE_ID "com.routingbridge.app"
     ICON_BIG "${CMAKE_CURRENT_LIST_DIR}/Assets/AppIcon.png"
     MICROPHONE_PERMISSION_ENABLED TRUE
-    MICROPHONE_PERMISSION_TEXT "RoutingBridge needs audio input access to receive Dante Virtual Soundcard channels."
+    MICROPHONE_PERMISSION_TEXT "RoutingBridge needs audio input access to receive multichannel virtual audio or Dante channels."
 )
 
 target_sources(RoutingBridge
@@ -41,8 +41,33 @@ target_link_libraries(RoutingBridge
 )
 
 if(APPLE)
+    add_subdirectory(Driver)
+    add_dependencies(RoutingBridge RoutingBridgeAudioPackage)
+    set_property(TARGET RoutingBridge APPEND PROPERTY LINK_DEPENDS "${ROUTINGBRIDGE_AUDIO_PACKAGE}")
     add_custom_command(TARGET RoutingBridge POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${ROUTINGBRIDGE_AUDIO_PACKAGE}"
+            "$<TARGET_BUNDLE_DIR:RoutingBridge>/Contents/Resources/RoutingBridgeAudio.pkg"
         COMMAND codesign --force --deep --sign - "$<TARGET_BUNDLE_DIR:RoutingBridge>"
         VERBATIM
     )
+endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(SpeakerSettingsTests Tests/SpeakerSettingsTests.cpp)
+    target_link_libraries(SpeakerSettingsTests PRIVATE juce::juce_data_structures)
+    target_compile_definitions(SpeakerSettingsTests PRIVATE JUCE_USE_CURL=0)
+    add_test(NAME SpeakerSettingsTests COMMAND SpeakerSettingsTests)
+    add_executable(StartupEnvelopeTests Tests/StartupEnvelopeTests.cpp)
+    add_test(NAME StartupEnvelopeTests COMMAND StartupEnvelopeTests)
+    add_executable(SpatialMixTests Tests/SpatialMixTests.cpp)
+    add_test(NAME SpatialMixTests COMMAND SpatialMixTests)
+    add_executable(LoopbackBufferTests Tests/LoopbackBufferTests.cpp)
+    add_test(NAME LoopbackBufferTests COMMAND LoopbackBufferTests)
+    if(APPLE)
+        add_executable(VirtualDriverTests Tests/VirtualDriverTests.cpp Driver/Driver.cpp)
+        target_link_libraries(VirtualDriverTests PRIVATE RoutingBridgeASPL)
+        add_dependencies(VirtualDriverTests RoutingBridgeAudio)
+        add_test(NAME VirtualDriverTests COMMAND VirtualDriverTests "$<TARGET_BUNDLE_DIR:RoutingBridgeAudio>")
+    endif()
 endif()

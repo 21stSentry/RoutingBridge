@@ -1,3 +1,71 @@
+# L/R sum options for outputs 3 and 4 — 28 October 2026
+
+- Release build passed; installed to `~/Applications/RoutingBridge.app`. Build/installed signatures and executable hashes verified. Previous installed app backup: `/Users/michaeldevin/Library/Application Support/RoutingBridge/Backups/RoutingBridge-before-LR-sum-20261028-214923.app`. No live audio listening test.
+
+- Added independent main-window toggles **L/R sum to 3** and **L/R sum to 4**. Both default off, persist inside speakerConfiguration XML, and older settings default them off.
+- Each replaces the physical output's route with the processed `(L + R) / 2`, after input trims and phantom-center folding/headroom. Both coexist with the existing Headphone 2 sum. Under the default map these replace C on 3 and LFE on 4; no C/LFE is mixed in separately. Test tone still bypasses the mix.
+- Active sum rows are disabled in the matrix with explanatory tooltips. The underlying assignments are preserved and resume when a sum is disabled. These two options work on any selected output device with the corresponding channel available.
+- SpatialMixTests cover every combination of the new toggles, phantom center on/off, trims, HP2 coexistence, restoring routes, short devices and null/missing channels. SpeakerSettingsTests cover saving/restoring both choices, independent choices and old settings. All five CTest suites pass.
+
+---
+
+# Speaker settings and startup transient — 28 October 2026
+
+- Speaker config Apply now writes routing, all 16 trim values and all delay-field values to one versioned XML preference in the existing RoutingBridge settings file. Defaults remain MOTU 1–12 with unity trims; invalid saved values are rejected.
+- Dialog reopening restores the applied trims and delays instead of resetting them to zero. Delay fields explicitly say inactive: values are retained, but delay DSP is still not implemented. Trim entry is bounded to −60 through +20 dB.
+- Matrix edits persist the full output-to-input mapping, including an input feeding multiple outputs. The Headphone 2 toggle is also remembered. Write failures from Speaker config and matrix edits surface in the main status.
+- The active audio callback is registered before selecting/opening the devices. Every device start/restart resets an envelope that holds all app outputs silent for 100 ms and fades in over 100 ms, including HP2 and test tone. Hardware/clock transients outside the app callback still need a live listening check; no claim that the reported pop is conclusively eliminated.
+- Added SpeakerSettingsTests (actual temporary PropertiesFile save/reload, duplicate routes, all speaker fields, missing/invalid/unknown settings) and StartupEnvelopeTests (44.1/48/96 kHz, callback boundaries, channel balance, null channels and restart). All five CTest suites pass.
+- Release build succeeded and was copied to `~/Applications/RoutingBridge.app`; build and installed signatures verify, and installed executable hash matches the build. Previous app is backed up at `~/Library/Application Support/RoutingBridge/Backups/RoutingBridge-before-speaker-save-20261028-213349.app`. App was not launched for a hardware listening test.
+
+---
+
+# Installed app and Dock — 24 October 2026
+
+- Latest app installed at `~/Applications/RoutingBridge.app`.
+- Dock was pinned to the old `build/RoutingBridge_artefacts/RoutingBridge.app`; its entry now points to the installed app. Old bookmark/mtime metadata was removed and Dock restarted.
+- Dock preference backup is under `~/Library/Application Support/RoutingBridge/Backups/`.
+- After future builds, quit the running app and copy `build-motu/RoutingBridge_artefacts/Release/RoutingBridge.app` to `~/Applications/RoutingBridge.app` with `ditto` before relaunching. See README. Merely rebuilding/opening the build artifact does not update the Dock's installed app.
+
+---
+
+# Session Handoff — Built-in virtual audio device
+
+Date: 2026-10-23 PDT
+
+- RoutingBridge now builds its own `RoutingBridge Audio` Core Audio AudioServerPlugIn device. No third-party virtual audio app needs installing.
+- `Driver/Driver.cpp` uses the pinned vendored libASPL interfaces (`ThirdParty/README.md`). 16 input/output channels, fixed 48 kHz interleaved float32, 12-channel preferred 7.1.4 layout with C on 3.
+- `Driver/LoopbackBuffer.h`: preallocated timestamp-addressed loopback, 16,384-frame storage, 2,048-frame delay (~43 ms), atomic sample bits/frame tags, multiple non-consuming readers, stale/missing frames become silence. Resets on first-client IO start.
+- CMake builds a driver bundle and installer package; packages include MIT and Apple license notices. The package is embedded in the app before ad-hoc signing. Installer fixes the destination to `/Library/Audio/Plug-Ins/HAL/RoutingBridgeAudio.driver`, uses root:wheel ownership, and requests a restart. It is a local unsigned installer, not notarized distribution.
+- UI: Install audio device opens the embedded package in macOS Installer. Use app audio device selects it as app input and Mac default playback output (only when a hardware output is open). Audio MIDI Setup opens Apple's configuration app. No driver is silently installed, no audio server is killed, and no default output is changed on launch.
+- Installer authentication cannot be supplied by the agent (`sudo -n` requires a password). System installation and live Apple Music/MOTU routing remain to be verified after the user authenticates and restarts.
+- The driver is excluded from hardware output choices to avoid feedback. The input selector remembers choices and otherwise prefers the built-in device before optional third-party/Dante inputs. Built-in input restricts the sample-rate selector to 48 kHz.
+- Startup now configures input/output together, initially opening neither, avoiding accidental use of built-in microphone/speakers while looking for the requested devices.
+- Verification: Release app/driver/package build passed; all three CTest suites passed; standalone loopback tests also passed UndefinedBehaviorSanitizer. The actual .driver bundle loads through its factory and answers the HAL device-list property. App and staged driver signatures verify, the embedded installer exactly matches the built package, and app launch succeeded. No system driver installation or live Apple Music/MOTU playback is claimed.
+- Tests: SpatialMixTests, LoopbackBufferTests (including simultaneous readers/writer), VirtualDriverTests (formats/layouts, real IO handler loopback/restart, actual bundle loading and HAL function-table property dispatch). See README for build/install/use/removal steps.
+
+---
+
+The following records earlier stages; external virtual-device requirements and the prior initial device-opening behavior are superseded above.
+
+# Session Handoff — Phantom center update
+
+Date: 2026-10-23 PDT
+
+- Local Git repository initialized. MOTU baseline committed as `98462c0` before phantom-center changes; build directories are ignored.
+- `Source/SpatialMix.h` is the live DSP for mapping, trims, phantom center and Headphone 2. It replaces `HeadphoneFeed.h` and the old callback's direct-copy implementation.
+- Phantom center defaults on: trim inputs, add C at -3 dB to L/R, zero logical C, apply -6 dB across all logical speaker channels, then map to physical outputs. Any route assigned C is silent. Headphone 2 follows processed L/R including folded C. Test tone bypasses processing.
+- UI toggle shows headroom; matrix headers show logical speaker labels, and tooltips explain processing.
+- Input device choice and phantom-center toggle are saved in JUCE user settings under `~/Library/Application Support/RoutingBridge/`. Other routing/trim/HP2 settings remain session-only.
+- Startup restores an available saved input, otherwise searches BlackHole 16ch, BlackHole 64ch, Dolby Audio Bridge, then Dante. No generic microphone or stereo virtual device is auto-selected.
+- Apple Music must feed a multichannel virtual device configured as 7.1.4 with expected channel assignments; RoutingBridge cannot capture audio playing directly to MOTU. See README setup steps. No macOS, Apple Music or hardware routing settings are changed automatically.
+- Verification: Release build passed without new compiler warnings, CTest passed, UndefinedBehaviorSanitizer DSP run passed, signature verification passed, and the app launched successfully. Live Apple Music/virtual-device/MOTU playback remains unverified. Implementation is left uncommitted relative to the requested baseline checkpoint.
+- `SpatialMixTests` is registered with CTest. It checks isolated C, headroom with coherent full-scale inputs, direct bypass, remapping/trims, HP2 consistency, invalid routes, missing inputs and null/short device buffers. It uses explicit checks, including in Release builds.
+
+---
+
+The following documents the preceding MOTU baseline. Its lack of phantom-center support and tests has been superseded above.
+
 # Session Handoff — MOTU update
 
 Date: 2026-10-23 PDT
