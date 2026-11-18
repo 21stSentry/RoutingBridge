@@ -1,4 +1,5 @@
 #include <juce_audio_utils/juce_audio_utils.h>
+#include "NetworkAudio.h"
 #include "SpatialMix.h"
 #include "SpeakerSettings.h"
 #include "StartupEnvelope.h"
@@ -285,6 +286,7 @@ public:
 
     ~BridgeEngine()
     {
+        stopNetworkInput();
         inputManager.removeAudioCallback (&bridgeCallback);
     }
 
@@ -514,6 +516,48 @@ public:
         preferences.getUserSettings()->setValue ("phantomCenter", enabled);
         preferences.getUserSettings()->saveIfNeeded();
     }
+    // Network input: receives up to 12 channels of PCM audio over UDP (sent by the
+    // RoutingBridge sender) and uses them instead of the selected input device.
+    bool isNetworkInputActive() const { return networkActive.load (std::memory_order_relaxed); }
+    int getNetworkPort() { return preferences.getUserSettings()->getIntValue ("networkPort", 47100); }
+    int getNetworkLatencyMs() { return preferences.getUserSettings()->getIntValue ("networkLatencyMs", 100); }
+    uint64_t getNetworkPacketsIn() const { return networkReceiver.stats.packetsIn.load (std::memory_order_relaxed); }
+    uint64_t getNetworkUnderruns() const { return networkReceiver.stats.underruns.load (std::memory_order_relaxed); }
+
+    juce::String startNetworkInput (int port, int latencyMs)
+    {
+        if (! juce::isPositiveAndBelow (port, 65536) || port < 1024)
+            return "Network port must be between 1024 and 65535";
+        const auto block = getBufferSize();
+        if (block <= 0 || block > (int) networkAudio::Receiver::maxFrames)
+            return "Open an audio device before starting network input";
+        stopNetworkInput();
+        if (! networkReceiver.start (port, kBridgeChannels, getSampleRate(), block, latencyMs / 1000.0))
+            return "Could not listen on UDP port " + juce::String (port) + " (already in use?)";
+        networkBlock.store (block, std::memory_order_relaxed);
+        networkRate.store (getSampleRate(), std::memory_order_relaxed);
+        networkActive.store (true, std::memory_order_release);
+        preferences.getUserSettings()->setValue ("networkPort", port);
+        preferences.getUserSettings()->setValue ("networkLatencyMs", latencyMs);
+        preferences.getUserSettings()->saveIfNeeded();
+        return {};
+    }
+
+    void stopNetworkInput()
+    {
+        networkActive.store (false, std::memory_order_release);
+        networkReceiver.stop();
+    }
+
+    // Call from the UI timer: restarts the receiver if the device rate or block size changed.
+    void maintainNetworkInput()
+    {
+        if (isNetworkInputActive()
+            && (getBufferSize() != networkBlock.load (std::memory_order_relaxed)
+                || std::abs (getSampleRate() - networkRate.load (std::memory_order_relaxed)) > 0.5))
+            lastError = startNetworkInput (getNetworkPort(), getNetworkLatencyMs());
+    }
+
     bool isHeadphoneFeedEnabled() const { return headphoneFeedEnabled.load (std::memory_order_relaxed); }
     void setHeadphoneFeedEnabled (bool enabled)
     {
@@ -614,9 +658,32 @@ private:
                                                int numSamples,
                                                const juce::AudioIODeviceCallbackContext&) override
         {
+            if (numSamples > (int) networkAudio::Receiver::maxFrames)
+            {
+                for (int ch = 0; ch < numOutputChannels; ++ch)
+                    if (outputChannelData[ch] != nullptr)
+                        juce::FloatVectorOperations::clear (outputChannelData[ch], numSamples);
+                return;
+            }
             for (int ch = 0; ch < numOutputChannels; ++ch)
                 if (outputChannelData[ch] != nullptr)
                     juce::FloatVectorOperations::clear (outputChannelData[ch], numSamples);
+
+            if (owner.networkActive.load (std::memory_order_acquire))
+            {
+                // Network audio replaces the device input. A mismatched block (device
+                // is changing) yields silence until the receiver is restarted.
+                const bool matches = numSamples == owner.networkBlock.load (std::memory_order_relaxed);
+                for (size_t ch = 0; ch < owner.networkPtrs.size(); ++ch)
+                    owner.networkPtrs[ch] = owner.networkBuffers[ch].data();
+                if (matches)
+                    owner.networkReceiver.process (owner.networkPtrs.data(), kBridgeChannels, numSamples);
+                else
+                    for (auto* p : owner.networkPtrs)
+                        juce::FloatVectorOperations::clear (p, std::min (numSamples, (int) networkAudio::Receiver::maxFrames));
+                inputChannelData = owner.networkConstPtrs.data();
+                numInputChannels = kBridgeChannels;
+            }
 
             owner.inputCallbackCount.fetch_add (1, std::memory_order_relaxed);
             owner.outputCallbackCount.fetch_add (1, std::memory_order_relaxed);
@@ -872,6 +939,27 @@ private:
     std::atomic<int> lastInputChannelCount { 0 };
     std::atomic<int> lastOutputChannelCount { 0 };
     std::atomic<float> lastInputPeak { 0.0f };
+    networkAudio::Receiver networkReceiver;
+    std::atomic<bool> networkActive { false };
+    std::atomic<int> networkBlock { 0 };
+    std::atomic<double> networkRate { 0.0 };
+    std::array<std::vector<float>, kBridgeChannels> networkBuffers = makeNetworkBuffers();
+    std::array<float*, kBridgeChannels> networkPtrs {};
+    std::array<const float*, kBridgeChannels> networkConstPtrs = makeConstPtrs (networkBuffers);
+    static std::array<std::vector<float>, kBridgeChannels> makeNetworkBuffers()
+    {
+        std::array<std::vector<float>, kBridgeChannels> b;
+        for (auto& v : b)
+            v.assign (networkAudio::Receiver::maxFrames, 0.0f);
+        return b;
+    }
+    static std::array<const float*, kBridgeChannels> makeConstPtrs (std::array<std::vector<float>, kBridgeChannels>& b)
+    {
+        std::array<const float*, kBridgeChannels> p {};
+        for (size_t i = 0; i < p.size(); ++i)
+            p[i] = b[i].data();
+        return p;
+    }
     std::atomic<bool> testToneEnabled { false };
     std::atomic<bool> headphoneFeedEnabled { true };
     std::array<std::atomic<bool>, 2> lrSumOutputs {};
@@ -1127,6 +1215,33 @@ public:
         };
         addAndMakeVisible (useAudioButton);
 
+        networkInputButton.setButtonText ("Network input");
+        networkInputButton.setTooltip ("Receive up to 12 channels over UDP from the RoutingBridge sender instead of the audio input.");
+        networkInputButton.onClick = [this]
+        {
+            if (networkInputButton.getToggleState())
+            {
+                lastError = engine.startNetworkInput (networkPortEditor.getText().getIntValue(),
+                                                      networkLatencyBox.getSelectedId());
+                if (lastError.isNotEmpty())
+                    networkInputButton.setToggleState (false, juce::dontSendNotification);
+            }
+            else
+                engine.stopNetworkInput();
+        };
+        addAndMakeVisible (networkInputButton);
+        networkPortEditor.setText (juce::String (engine.getNetworkPort()), false);
+        networkPortEditor.setInputRestrictions (5, "0123456789");
+        networkPortEditor.setTooltip ("UDP port to listen on (1024-65535)");
+        addAndMakeVisible (networkPortEditor);
+        for (int ms : { 50, 100, 200, 500, 1000 })
+            networkLatencyBox.addItem (juce::String (ms) + " ms", ms);
+        networkLatencyBox.setSelectedId (engine.getNetworkLatencyMs(), juce::dontSendNotification);
+        if (networkLatencyBox.getSelectedId() == 0)
+            networkLatencyBox.setSelectedId (100, juce::dontSendNotification);
+        networkLatencyBox.setTooltip ("Network jitter buffer: more latency survives a worse connection");
+        addAndMakeVisible (networkLatencyBox);
+
         audioSetupButton.setButtonText ("Audio MIDI Setup");
         audioSetupButton.onClick = []
         {
@@ -1184,13 +1299,13 @@ public:
         refreshMatrix();
         lastError = engine.getLastError();
         startTimerHz (20);
-        setSize (1240, 860);
+        setSize (1240, 896);
     }
 
     void resized() override
     {
         auto area = getLocalBounds().reduced (16);
-        auto top = area.removeFromTop (186);
+        auto top = area.removeFromTop (222);
         auto row1 = top.removeFromTop (36);
         inputDeviceBox.setBounds (row1.removeFromLeft (330).reduced (4));
         outputDeviceBox.setBounds (row1.removeFromLeft (330).reduced (4));
@@ -1208,6 +1323,10 @@ public:
         installAudioButton.setBounds (deviceActions.removeFromLeft (210).reduced (4));
         useAudioButton.setBounds (deviceActions.removeFromLeft (230).reduced (4));
         audioSetupButton.setBounds (deviceActions.removeFromLeft (190).reduced (4));
+        auto networkRow = top.removeFromTop (36);
+        networkInputButton.setBounds (networkRow.removeFromLeft (150).reduced (8, 4));
+        networkPortEditor.setBounds (networkRow.removeFromLeft (80).reduced (4));
+        networkLatencyBox.setBounds (networkRow.removeFromLeft (110).reduced (4));
         statusLabel.setBounds (top.removeFromTop (42).reduced (4));
 
         auto meterArea = area.removeFromLeft (360);
@@ -1360,6 +1479,7 @@ private:
 
     void timerCallback() override
     {
+        engine.maintainNetworkInput();
         for (int ch = 0; ch < kBridgeChannels; ++ch)
         {
             inputMeters[(size_t) ch].setLevel (engine.getInputLevel (ch));
@@ -1375,7 +1495,11 @@ private:
                     + "    Output: " + juce::String (engine.isOutputOpen() ? "open" : "closed")
                     + "    Phantom: " + juce::String (engine.isPhantomCenterEnabled() ? "on (-6 dB)" : "off")
                     + "    HP2 sum: " + juce::String (engine.isHeadphoneFeedActive() ? "on (15/16)" : "off")
-                    + "    MOTU test: " + juce::String (engine.isTestToneEnabled() ? "on" : "off");
+                    + "    MOTU test: " + juce::String (engine.isTestToneEnabled() ? "on" : "off")
+                    + (engine.isNetworkInputActive()
+                           ? "    Network: " + juce::String ((juce::int64) engine.getNetworkPacketsIn()) + " pkts, "
+                                 + juce::String ((juce::int64) engine.getNetworkUnderruns()) + " dropouts"
+                           : juce::String());
 
         if (lastError.isNotEmpty())
             status = "Error: " + lastError + "    " + status;
@@ -1421,6 +1545,9 @@ private:
     juce::ToggleButton headphoneFeedButton;
     std::array<juce::ToggleButton, 2> lrSumButtons;
     juce::ToggleButton phantomCenterButton;
+    juce::ToggleButton networkInputButton;
+    juce::TextEditor networkPortEditor;
+    juce::ComboBox networkLatencyBox;
     juce::TextButton speakerConfigButton;
     juce::TextButton installAudioButton;
     juce::TextButton useAudioButton;

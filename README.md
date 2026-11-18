@@ -43,6 +43,38 @@ The local build ad-hoc signs the app and driver; the installer is unsigned and i
 
 To remove it, first switch the Mac output to MOTU or built-in speakers, close RoutingBridge, then remove `/Library/Audio/Plug-Ins/HAL/RoutingBridgeAudio.driver` using Finder with administrator authentication and restart. The app and source remain untouched. Re-running the bundled installer repairs or replaces this driver's installed files.
 
+## Network input (version 2)
+
+Stream up to 12 channels from a Home PC running Cubase to this Mac over the internet,
+point to point, as uncompressed 32-bit float PCM. Transport is built on the vendored
+[AOO](https://git.iem.at/aoo/aoo) library (jitter buffer, clock-drift resampling,
+packet resend) over UDP.
+
+**On the Mac (receiver):** tick **Network input** in RoutingBridge, choose a UDP port
+(default 47100) and a jitter buffer (50 ms - 1 s). It replaces the audio input device
+and feeds the same mixing, phantom-center and routing path. Open the audio device first;
+changing the sample rate or buffer restarts the receiver automatically. The status line
+shows packets received and dropouts.
+
+**On the PC (sender):** build or install the **RoutingBridge Sender** VST3 (also built as a
+standalone app). Insert it on a 12-channel (7.1.4 or 12 discrete) bus in Cubase; audio
+passes through unchanged. Enter the Mac's address and the same port, then **Start streaming**.
+The destination and streaming state are saved with the Cubase project.
+
+**Connecting the two sites:** use a VPN such as Tailscale or WireGuard and enter the Mac's
+VPN address in the sender. This avoids port forwarding and exposes no public port. There
+is no encryption or authentication in this stream, so do not forward the UDP port to the
+open internet.
+
+**Bandwidth and latency:** 12 channels at 48 kHz is about 18 Mbps each way of audio
+(plus about 3% overhead). The sender uses 1200-byte packets, safe across the internet.
+Latency is the jitter-buffer setting plus the network delay; 100-200 ms is a reasonable start.
+It is for listening and monitoring, not for playing in time.
+
+Build: `cmake --build build-motu --target RoutingBridgeSender_VST3 RoutingBridgeSender_Standalone`.
+The VST3 is in `build-motu/RoutingBridgeSender_artefacts/Release/VST3/`. Build the same
+targets on Windows to get a Windows VST3 (see `SESSION_HANDOFF.md` for what is untested).
+
 ## Controls and limitations
 
 - Select input/output devices, sample rate and buffer size. Startup restores/searches for a multichannel input and looks for `1248` output; an unavailable MOTU is reported rather than falling back to Dante output.

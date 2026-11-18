@@ -1,3 +1,16 @@
+# Network input and Sender (version 2) — 18 November 2026
+
+- Version 2.0.0. Version 1 is tagged `v1-final`. Upstream AOO (`dc2a5be`, BSD) vendored in `ThirdParty/aoo`, PCM only; see `ThirdParty/README.md`.
+- `Source/NetworkAudio.h`: `networkAudio::Receiver` (AOO sink) and `Sender` (AOO source) over one UDP socket each, with a network thread. Audio-thread calls never allocate or lock. Sending uses raw `sendto` on the socket handle, because JUCE's host/port `write()` does a lookup per packet and was far too slow.
+- App: **Network input** toggle, port field and jitter-buffer choice. Replaces the device input, auto-restarts when the device rate or buffer changes. Port and latency are saved in the settings file.
+- `Sender/`: VST3 + standalone "RoutingBridge Sender" (12-ch 7.1.4 or discrete, pass-through, re-blocks any host block size into fixed 256-frame AOO blocks). Saves host/port/streaming in plugin state.
+- Tests (all 7 CTest suites pass): NetworkAudioTests (idle/stopped silence, port in use, real-time 12-channel loopback at two jitter settings with zero bad samples, 2% packet loss with 0.000% bad samples), SenderPluginTests (real processor with host blocks of 480 and 333, both layouts, pass-through, state round trip, bad address/state/layout).
+- Not verified: no live test over a real internet link; no Cubase run; the Windows build of the sender was never compiled (Windows `sendto`/winsock path is untested); no listening test; the installed app in `~/Applications` was NOT updated this session.
+- Quirk on this Mac: a UDP `sendto` costs about 350 us per packet (even to loopback; receiving is about 52 us). Irrelevant to the receiver role, but it limits loopback tests, which therefore use 4000-byte packets. The sender plugin defaults to 1200 bytes for the internet.
+- No encryption or authentication on the stream: use a VPN.
+
+---
+
 # L/R sum options for outputs 3 and 4 — 28 October 2026
 
 - Release build passed; installed to `~/Applications/RoutingBridge.app`. Build/installed signatures and executable hashes verified. Previous installed app backup: `/Users/michaeldevin/Library/Application Support/RoutingBridge/Backups/RoutingBridge-before-LR-sum-20261028-214923.app`. No live audio listening test.
